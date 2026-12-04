@@ -1,0 +1,9 @@
+name: druse-driver
+version: 0.0.1
+
+description: |
+  A Crystal client driver for Druse and Redis-compatible servers with
+  connection pooling, TCP/UNIX socket support, and key-prefix routing.
+
+crystal: ">= 1.10.0"
+license: MIT

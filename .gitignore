@@ -1,0 +1,24 @@
+# Crystal build / cache / docs
+/.crystal/
+/bin/
+/docs/
+*.dwarf
+
+# Shards
+/lib/
+/.shards/
+/shard.lock
+
+# Local env / logs
+.env
+.env.*
+*.log
+
+# Editor / OS / AI tools
+.DS_Store
+.idea/
+.vscode/
+.claude/
+.gemini/
+*.swp
+*~
