@@ -15,6 +15,7 @@ module DruseDriver
 
     private class Slot
       property socket : Socket? = nil
+      property generation : UInt64 = 0_u64
     end
 
     getter url : String
@@ -23,6 +24,7 @@ module DruseDriver
 
     @parsed_url : ParsedUrl
     @pool : Channel(Slot)
+    @generation = Atomic(UInt64).new(0_u64)
     @closed = false
 
     def initialize(@url : String, @pool_size : Int32, @timeout : Time::Span)
@@ -33,12 +35,27 @@ module DruseDriver
 
     def send_command(args : Array(String)) : Reply
       checkout do |slot|
-        was_reused = !slot.socket.nil?
-        begin
-          send_once(slot, args)
-        rescue ex : IO::Error
+        if slot.socket && slot.generation != @generation.get
           close_socket(slot)
-          raise ex if !was_reused || ex.is_a?(IO::TimeoutError) || !retryable?(args)
+        end
+        was_reused = !slot.socket.nil?
+        write_failed = false
+        begin
+          socket = connect(slot)
+          begin
+            Protocol.write_command(socket, args)
+          rescue ex : IO::Error
+            write_failed = true
+            raise ex
+          end
+          Protocol.read_reply(socket)
+        rescue ex : IO::Error
+          failed_generation = slot.generation
+          close_socket(slot)
+          if was_reused && !ex.is_a?(IO::TimeoutError)
+            advance_generation(failed_generation)
+          end
+          raise ex unless can_retry?(was_reused, write_failed, ex, args)
           begin
             send_once(slot, args)
           rescue retry_ex
@@ -83,6 +100,16 @@ module DruseDriver
       end
     end
 
+    private def can_retry?(was_reused : Bool, write_failed : Bool, ex : IO::Error, args : Array(String)) : Bool
+      return false if !was_reused || ex.is_a?(IO::TimeoutError)
+      return true if retryable?(args)
+      write_failed && ex.os_error == Errno::EPIPE
+    end
+
+    private def advance_generation(failed_generation : UInt64) : Nil
+      @generation.compare_and_set(failed_generation, failed_generation &+ 1_u64)
+    end
+
     private def retryable?(args : Array(String)) : Bool
       cmd = args[0]?
       return false unless cmd
@@ -110,6 +137,7 @@ module DruseDriver
         return existing
       end
 
+      generation = @generation.get
       socket = case endpoint = @parsed_url.endpoint
                in TcpEndpoint
                  tcp = TCPSocket.new(endpoint.host, endpoint.port, connect_timeout: @timeout)
@@ -134,6 +162,7 @@ module DruseDriver
         end
 
         slot.socket = socket
+        slot.generation = generation
         socket
       rescue ex
         begin

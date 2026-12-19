@@ -285,4 +285,118 @@ describe DruseDriver::Client do
     server.try(&.close)
     File.delete?(sock_path) if sock_path
   end
+
+  it "retries non-idempotent commands on Broken pipe during write over a reused UNIX socket" do
+    sock_path = File.join(Dir.tempdir, "druse_driver_epipe_#{Random.rand(1_000_000)}.sock")
+    File.delete?(sock_path)
+
+    server1 = UNIXServer.new(sock_path)
+    server1_client : UNIXSocket? = nil
+    server1_done = Channel(Nil).new(1)
+    spawn do
+      if sock = server1.accept?
+        server1_client = sock
+        # Reply to initial PING, then close the client socket to simulate server restart.
+        line = sock.gets
+        if line && line.starts_with?('*')
+          count = line[1..].chomp.to_i
+          count.times do
+            len = sock.gets.not_nil![1..].chomp.to_i
+            buf = Bytes.new(len)
+            sock.read_fully(buf)
+            crlf = uninitialized UInt8[2]
+            sock.read_fully(crlf.to_slice)
+          end
+          sock << "+PONG\r\n"
+          sock.flush
+        end
+        sock.close
+      end
+      server1_done.send(nil)
+    end
+
+    client = DruseDriver::Client.new("unix://#{sock_path}", pool_size: 1)
+    client.command("PING").should eq("PONG") # establishes pooled socket
+    server1_done.receive
+    server1.close
+
+    # Start replacement server on the same UNIX socket path.
+    server2 = MockRespServer.unix(sock_path) { |_args| "+OK\r\n" }
+    # Give the kernel a moment to surface EPIPE on the closed peer socket.
+    sleep 10.milliseconds
+
+    client.command("SET", "challenge:1", "payload").should eq("OK")
+    server2.commands.should eq([["SET", "challenge:1", "payload"]])
+    client.close
+  ensure
+    server1_client.try(&.close) rescue nil
+    server1.try(&.close) rescue nil
+    server2.try(&.close) rescue nil
+    File.delete?(sock_path) if sock_path
+  end
+
+  it "invalidates stale sibling pooled sockets after a reused connection error" do
+    sock_path = File.join(Dir.tempdir, "druse_driver_gen_#{Random.rand(1_000_000)}.sock")
+    File.delete?(sock_path)
+
+    server1_clients = [] of UNIXSocket
+    server1_mutex = Mutex.new
+    server1 = UNIXServer.new(sock_path)
+    spawn do
+      loop do
+        sock = server1.accept? || break
+        server1_mutex.synchronize { server1_clients << sock }
+        spawn do
+          loop do
+            line = sock.gets || break
+            break unless line.starts_with?('*')
+            count = line[1..].chomp.to_i
+            count.times do
+              len = sock.gets.not_nil![1..].chomp.to_i
+              buf = Bytes.new(len)
+              sock.read_fully(buf)
+              crlf = uninitialized UInt8[2]
+              sock.read_fully(crlf.to_slice)
+            end
+            sock << "+PONG\r\n"
+            sock.flush
+          end
+        rescue IO::Error
+        end
+      end
+    rescue IO::Error
+    end
+
+    client = DruseDriver::Client.new("unix://#{sock_path}", pool_size: 4)
+    # Warm up all 4 pooled slots on server1.
+    ready = Channel(Nil).new(4)
+    4.times do
+      spawn do
+        client.command("PING").should eq("PONG")
+        ready.send(nil)
+      end
+    end
+    4.times { ready.receive }
+
+    # Wait briefly until all 4 sockets are registered, then simulate restart.
+    sleep 10.milliseconds
+    server1_mutex.synchronize do
+      server1_clients.each { |sock| sock.close rescue nil }
+    end
+    server1.close
+
+    server2 = MockRespServer.unix(sock_path) { |_args| "+OK\r\n" }
+    sleep 10.milliseconds
+
+    # All 4 subsequent non-idempotent commands should succeed cleanly.
+    4.times do |i|
+      client.command("SET", "challenge:#{i}", "v").should eq("OK")
+    end
+    server2.commands.size.should eq(4)
+    client.close
+  ensure
+    server1.try(&.close) rescue nil
+    server2.try(&.close) rescue nil
+    File.delete?(sock_path) if sock_path
+  end
 end
