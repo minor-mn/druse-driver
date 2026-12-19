@@ -235,7 +235,7 @@ describe DruseDriver::Client do
     deep_srv.try(&.close)
   end
 
-  it "retries once when a reused pooled connection is dropped" do
+  it "retries once when a reused pooled connection is dropped for read-only commands" do
     calls = 0
     server, port = MockRespServer.tcp do |_args|
       calls += 1
@@ -246,6 +246,30 @@ describe DruseDriver::Client do
     client.command("PING").should eq("PONG") # establishes pooled socket
     client.command("PING").should eq("PONG") # 2nd drops, retries as 3rd -> PONG
     calls.should eq(3)
+    client.close
+  ensure
+    server.try(&.close)
+  end
+
+  it "does not automatically retry non-idempotent commands when a reused connection drops" do
+    calls = 0
+    server, port = MockRespServer.tcp do |args|
+      calls += 1
+      if args[0] == "PING"
+        "+PONG\r\n"
+      else
+        "__DROP__"
+      end
+    end
+
+    client = DruseDriver::Client.new("redis://127.0.0.1:#{port}", pool_size: 1)
+    client.command("PING").should eq("PONG") # establishes pooled socket
+    expect_raises(IO::Error) { client.command("RPUSH", "queue:unregister", "user-1") }
+    calls.should eq(2) # PING + 1 RPUSH (no retry)
+
+    client.command("PING").should eq("PONG") # reconnects cleanly
+    expect_raises(IO::Error) { client.command("EVAL", "return 1", "0") }
+    calls.should eq(4) # + PING + 1 EVAL (no retry)
     client.close
   ensure
     server.try(&.close)

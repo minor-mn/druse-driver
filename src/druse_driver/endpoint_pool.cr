@@ -1,6 +1,18 @@
 module DruseDriver
   # :nodoc:
   class EndpointPool
+    RETRYABLE_COMMANDS = Set{
+      "PING", "ECHO", "INFO", "DBSIZE", "TIME",
+      "GET", "MGET", "EXISTS", "TTL", "PTTL", "TYPE", "STRLEN",
+      "HGET", "HMGET", "HGETALL", "HEXISTS", "HKEYS", "HVALS", "HLEN",
+      "SISMEMBER", "SMEMBERS", "SCARD", "SRANDMEMBER",
+      "LRANGE", "LLEN", "LINDEX",
+      "ZSCORE", "ZCARD", "ZCOUNT", "ZRANK", "ZREVRANK",
+      "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE",
+      "KEYS", "SCAN", "HSCAN", "SSCAN", "ZSCAN",
+      "EVAL_RO", "EVALSHA_RO", "FCALL_RO",
+    }
+
     private class Slot
       property socket : Socket? = nil
     end
@@ -26,7 +38,7 @@ module DruseDriver
           send_once(slot, args)
         rescue ex : IO::Error
           close_socket(slot)
-          raise ex if !was_reused || ex.is_a?(IO::TimeoutError)
+          raise ex if !was_reused || ex.is_a?(IO::TimeoutError) || !retryable?(args)
           begin
             send_once(slot, args)
           rescue retry_ex
@@ -69,6 +81,12 @@ module DruseDriver
           end
         end
       end
+    end
+
+    private def retryable?(args : Array(String)) : Bool
+      cmd = args[0]?
+      return false unless cmd
+      RETRYABLE_COMMANDS.includes?(cmd.upcase)
     end
 
     private def send_once(slot : Slot, args : Array(String)) : Reply
