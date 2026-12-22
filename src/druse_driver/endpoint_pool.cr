@@ -13,6 +13,9 @@ module DruseDriver
       "EVAL_RO", "EVALSHA_RO", "FCALL_RO",
     }
 
+    # Error replies after which the server closes the connection.
+    CLOSING_ERRORS = {"ERR max number of clients reached", "ERR Protocol error"}
+
     private class Slot
       property socket : Socket? = nil
       property generation : UInt64 = 0_u64
@@ -31,6 +34,17 @@ module DruseDriver
       @parsed_url = Url.parse(@url)
       @pool = Channel(Slot).new(@pool_size)
       @pool_size.times { @pool.send(Slot.new) }
+    end
+
+    # Endpoint address without credentials, safe for messages and logs.
+    def address : String
+      case endpoint = @parsed_url.endpoint
+      in TcpEndpoint
+        host = endpoint.host
+        host.includes?(':') ? "[#{host}]:#{endpoint.port}" : "#{host}:#{endpoint.port}"
+      in UnixEndpoint
+        endpoint.path
+      end
     end
 
     def send_command(args : Array(String)) : Reply
@@ -58,10 +72,16 @@ module DruseDriver
           raise ex unless can_retry?(was_reused, write_failed, ex, args)
           begin
             send_once(slot, args)
+          rescue retry_ex : ServerError
+            close_socket(slot) if closing_error?(retry_ex)
+            raise retry_ex
           rescue retry_ex
             close_socket(slot)
             raise retry_ex
           end
+        rescue ex : ServerError
+          close_socket(slot) if closing_error?(ex)
+          raise ex
         rescue ex
           close_socket(slot)
           raise ex
@@ -104,6 +124,11 @@ module DruseDriver
       return false if !was_reused || ex.is_a?(IO::TimeoutError)
       return true if retryable?(args)
       write_failed && ex.os_error == Errno::EPIPE
+    end
+
+    private def closing_error?(ex : ServerError) : Bool
+      message = ex.message || ""
+      CLOSING_ERRORS.any? { |error| message.includes?(error) }
     end
 
     private def advance_generation(failed_generation : UInt64) : Nil

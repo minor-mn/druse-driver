@@ -20,6 +20,20 @@ describe DruseDriver::Protocol do
     )
   end
 
+  it "consumes the whole array before raising a nested error reply" do
+    io = IO::Memory.new("*3\r\n:1\r\n-ERR nested\r\n:2\r\n+NEXT\r\n")
+    expect_raises(DruseDriver::ServerError, /ERR nested/) { DruseDriver::Protocol.read_reply(io) }
+    DruseDriver::Protocol.read_reply(io).should eq("NEXT")
+  end
+
+  it "raises DruseDriver::Error on malformed integers and lengths" do
+    [":abc\r\n", "$abc\r\n", "*abc\r\n", ":\r\n"].each do |reply|
+      expect_raises(DruseDriver::Error, /invalid redis/) do
+        DruseDriver::Protocol.read_reply(IO::Memory.new(reply))
+      end
+    end
+  end
+
   it "raises on error replies, EOF, and unknown prefixes" do
     expect_raises(DruseDriver::Error, /ERR nope/) do
       DruseDriver::Protocol.read_reply(IO::Memory.new("-ERR nope\r\n"))

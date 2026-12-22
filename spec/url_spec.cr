@@ -22,6 +22,16 @@ describe DruseDriver::Url do
     with_acl.auth_args.should eq(["AUTH", "alice", "secret"])
   end
 
+  it "strips the brackets from IPv6 hosts" do
+    parsed = DruseDriver::Client.parse_url("redis://[::1]:6380")
+    parsed.endpoint.should eq(DruseDriver::TcpEndpoint.new("::1", 6380))
+  end
+
+  it "decodes percent-encoded credentials" do
+    DruseDriver::Client.parse_url("redis://:a%2Bb%40c@db.local").auth_args.should eq(["AUTH", "a+b@c"])
+    DruseDriver::Client.parse_url("unix:///tmp/a.sock?password=a%2Bb").auth_args.should eq(["AUTH", "a+b"])
+  end
+
   it "parses unix:// URLs with path, query auth, and db" do
     parsed = DruseDriver::Client.parse_url("unix:///tmp/druse.sock")
     parsed.endpoint.should eq(DruseDriver::UnixEndpoint.new("/tmp/druse.sock"))

@@ -19,7 +19,7 @@ module DruseDriver
     end
 
     private def self.parse_tcp(uri : URI) : ParsedUrl
-      host = uri.host
+      host = uri.hostname # without the brackets of an IPv6 literal
       raise Error.new("redis URL must include a host") unless host && !host.empty?
 
       auth_args = if password = uri.password
