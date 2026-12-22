@@ -10,6 +10,8 @@ module DruseDriver
       io.flush
     end
 
+    # Raises `ServerError` for error replies. The whole reply, including any
+    # remaining array elements, is consumed first so *io* stays in sync.
     def self.read_reply(io : IO) : Reply
       prefix = io.read_byte
       raise IO::EOFError.new("redis connection closed") unless prefix
@@ -18,11 +20,12 @@ module DruseDriver
       when '+'
         read_line(io)
       when '-'
-        raise Error.new("redis error: #{read_line(io)}")
+        raise ServerError.new("redis error: #{read_line(io)}")
       when ':'
-        read_line(io).to_i64
+        line = read_line(io)
+        line.to_i64? || raise Error.new("invalid redis integer: #{line}")
       when '$'
-        length = read_line(io).to_i
+        length = read_length(io)
         return nil if length < 0
 
         bytes = Bytes.new(length)
@@ -31,15 +34,26 @@ module DruseDriver
         io.read_fully(crlf.to_slice)
         String.new(bytes)
       when '*'
-        count = read_line(io).to_i
+        count = read_length(io)
         return [] of Reply if count < 0
 
         values = Array(Reply).new(count)
-        count.times { values << read_reply(io) }
+        error : ServerError? = nil
+        count.times do
+          values << read_reply(io)
+        rescue ex : ServerError
+          error ||= ex
+        end
+        raise error if error
         values
       else
         raise Error.new("invalid redis reply prefix: #{prefix.chr}")
       end
+    end
+
+    private def self.read_length(io : IO) : Int32
+      line = read_line(io)
+      line.to_i? || raise Error.new("invalid redis reply length: #{line}")
     end
 
     private def self.read_line(io : IO) : String

@@ -157,12 +157,21 @@ module DruseDriver
       strings(command("ZREVRANGE", key, start_idx.to_s, stop_idx.to_s))
     end
 
+    # Scores are returned as integers: fractions are truncated, and a score outside
+    # the `Int64` range (including `inf`) raises `Error`.
+    # Use `#zrevrange_withscores_f64` for fractional or infinite scores.
     def zrevrange_withscores(key : String) : Array({String, Int64})
-      strings(command("ZREVRANGE", key, "0", "-1", "WITHSCORES")).each_slice(2).compact_map do |pair|
-        next unless pair.size == 2
-        score = pair[1].to_i64? || pair[1].to_f64?.try(&.to_i64) || next
-        {pair[0], score}
-      end.to_a
+      zrevrange_score_pairs(key).compact_map do |(member, raw)|
+        score = raw.to_i64? || raw.to_f64?.try { |value| score_to_i64(value, raw) } || next
+        {member, score}
+      end
+    end
+
+    def zrevrange_withscores_f64(key : String) : Array({String, Float64})
+      zrevrange_score_pairs(key).compact_map do |(member, raw)|
+        score = raw.to_f64? || next
+        {member, score}
+      end
     end
 
     def zrangebyscore(key : String, min : String, max : String) : Array(String)
@@ -176,6 +185,18 @@ module DruseDriver
     def zremrangebyrank(key : String, start_idx : Int32 | Int64, stop_idx : Int32 | Int64) : Nil
       command("ZREMRANGEBYRANK", key, start_idx.to_s, stop_idx.to_s)
       nil
+    end
+
+    private def zrevrange_score_pairs(key : String) : Array({String, String})
+      strings(command("ZREVRANGE", key, "0", "-1", "WITHSCORES")).each_slice(2).compact_map do |pair|
+        {pair[0], pair[1]} if pair.size == 2
+      end.to_a
+    end
+
+    private def score_to_i64(value : Float64, raw : String) : Int64
+      value.to_i64
+    rescue OverflowError
+      raise Error.new("score out of Int64 range: #{raw}")
     end
 
     private def strings(reply : Reply) : Array(String)

@@ -8,6 +8,10 @@ module DruseDriver
   class Error < Exception
   end
 
+  # An error reply (`-ERR ...`) sent by the server.
+  class ServerError < Error
+  end
+
   alias Reply = String | Int64 | Nil | Array(Reply)
 end
 

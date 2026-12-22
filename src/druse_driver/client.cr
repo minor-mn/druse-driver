@@ -58,13 +58,16 @@ module DruseDriver
     def ping_all! : Nil
       @all_pools.each do |pool|
         unless pool.send_command(["PING"]) == "PONG"
-          raise Error.new("redis PING failed for #{pool.url}")
+          raise Error.new("redis PING failed for #{pool.address}")
         end
       end
     end
 
+    # Returns `false` when any endpoint is unreachable or does not answer `PONG`.
     def ping_all? : Bool
       @all_pools.all? { |pool| pool.send_command(["PING"]) == "PONG" }
+    rescue Error | IO::Error
+      false
     end
 
     def mget(keys : Enumerable(String)) : Array(String?)
@@ -175,31 +178,44 @@ module DruseDriver
           idx += 2
         end
         @default_pool
-      when "EVAL", "EVALSHA"
-        numkeys = args[2]?.try(&.to_i?) || 0
-        if numkeys > 0 && args.size >= 3 + numkeys
-          target = pool_for_key(args[3])
-          (1...numkeys).each do |offset|
-            if pool_for_key(args[3 + offset]) != target
-              raise Error.new("#{cmd} keys span multiple Druse endpoints")
-            end
-          end
-          target
-        else
-          @default_pool
-        end
-      when "MGET", "DEL", "EXISTS", "UNLINK"
-        return @default_pool if args.size < 2
-        target = pool_for_key(args[1])
-        (2...args.size).each do |i|
-          if pool_for_key(args[i]) != target
-            raise Error.new("#{cmd} keys span multiple Druse endpoints")
-          end
-        end
-        target
+      when "EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO", "BLMPOP", "BZMPOP"
+        pool_for_keys(cmd, counted_keys(args, 2))
+      when "ZUNION", "ZINTER", "ZDIFF", "SINTERCARD", "ZINTERCARD", "LMPOP", "ZMPOP"
+        pool_for_keys(cmd, counted_keys(args, 1))
+      when "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"
+        pool_for_keys(cmd, args[1, 1] + counted_keys(args, 2))
+      when "MGET", "DEL", "EXISTS", "UNLINK", "TOUCH", "WATCH", "PFCOUNT", "PFMERGE",
+           "SINTER", "SUNION", "SDIFF", "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE"
+        pool_for_keys(cmd, args[1..])
+      when "MSET", "MSETNX"
+        pool_for_keys(cmd, args[1..].each_slice(2).map(&.first).to_a)
+      when "RENAME", "RENAMENX", "COPY", "SMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMOVE", "BLMOVE",
+           "ZRANGESTORE", "GEOSEARCHSTORE", "LCS"
+        pool_for_keys(cmd, args[1, 2])
+      when "BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX"
+        pool_for_keys(cmd, args[1...-1])
+      when "BITOP"
+        pool_for_keys(cmd, args.size > 2 ? args[2..] : [] of String)
       else
         args.size >= 2 ? pool_for_key(args[1]) : @default_pool
       end
+    end
+
+    # Keys of a command that carries its key count at *count_index*, directly before the keys.
+    private def counted_keys(args : Array(String), count_index : Int32) : Array(String)
+      count = args[count_index]?.try(&.to_i?) || 0
+      first = count_index + 1
+      return [] of String unless 0 < count <= args.size - first
+      args[first, count]
+    end
+
+    private def pool_for_keys(cmd : String, keys : Array(String)) : EndpointPool
+      return @default_pool if keys.empty?
+      target = pool_for_key(keys[0])
+      unless keys.all? { |key| pool_for_key(key) == target }
+        raise Error.new("#{cmd} keys span multiple Druse endpoints")
+      end
+      target
     end
   end
 end

@@ -24,7 +24,7 @@ dependencies:
 ## Usage
 
 ```crystal
-require "druse_driver"
+require "druse-driver"
 
 client = DruseDriver::Client.new(
   "unix:///var/run/druse.sock",
@@ -40,6 +40,8 @@ client.set("greeting", "hello")
 puts client.get("greeting") # => "hello"
 client.close
 ```
+
+Percent-encode special characters in URL credentials. In particular, write `+` as `%2B`, because a bare `+` is decoded as a space.
 
 ## Development
 
