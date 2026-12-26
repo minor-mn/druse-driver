@@ -24,16 +24,56 @@ module DruseDriver
     getter url : String
     getter pool_size : Int32
     getter timeout : Time::Span
+    getter checkout_timeout : Time::Span
+    getter max_waiters : Int32?
 
     @parsed_url : ParsedUrl
     @pool : Channel(Slot)
     @generation = Atomic(UInt64).new(0_u64)
+    @in_use = Atomic(Int32).new(0)
+    @waiters = Atomic(Int32).new(0)
+    @metrics_mutex = Mutex.new
+    @checkout_count : UInt64 = 0_u64
+    @timeout_count : UInt64 = 0_u64
+    @max_waiters_rejected_count : UInt64 = 0_u64
+    @total_wait_time : Time::Span = Time::Span::ZERO
+    @max_wait_time : Time::Span = Time::Span::ZERO
+    @on_checkout : CheckoutCallback?
     @closed = false
 
-    def initialize(@url : String, @pool_size : Int32, @timeout : Time::Span)
+    def initialize(
+      @url : String,
+      @pool_size : Int32,
+      @timeout : Time::Span,
+      @checkout_timeout : Time::Span = Client::DEFAULT_CHECKOUT_TIMEOUT,
+      @max_waiters : Int32? = pool_size * Client::DEFAULT_MAX_WAITERS_MULTIPLIER,
+      @on_checkout : CheckoutCallback? = nil,
+    )
       @parsed_url = Url.parse(@url)
       @pool = Channel(Slot).new(@pool_size)
       @pool_size.times { @pool.send(Slot.new) }
+    end
+
+    def stats : PoolStats
+      in_use = @in_use.get
+      waiters = @waiters.get
+      available = {@pool_size - in_use, 0}.max
+      @metrics_mutex.synchronize do
+        PoolStats.new(
+          address: address,
+          pool_size: @pool_size,
+          in_use: in_use,
+          available: available,
+          waiters: waiters,
+          max_waiters: @max_waiters,
+          checkout_count: @checkout_count,
+          exhausted_count: @timeout_count + @max_waiters_rejected_count,
+          timeout_count: @timeout_count,
+          max_waiters_rejected_count: @max_waiters_rejected_count,
+          total_wait_time: @total_wait_time,
+          max_wait_time: @max_wait_time,
+        )
+      end
     end
 
     # Endpoint address without credentials, safe for messages and logs.
@@ -100,14 +140,17 @@ module DruseDriver
 
     private def checkout(& : Slot -> T) : T forall T
       raise Error.new("redis client is closed") if @closed
-      slot = @pool.receive? || raise Error.new("redis client is closed")
+      slot, wait_time = acquire_slot
+      in_use = @in_use.add(1) + 1
       begin
         if @closed
-          close_socket(slot)
           raise Error.new("redis client is closed")
         end
+        record_checkout(wait_time)
+        notify_checkout(wait_time, in_use, @waiters.get, nil)
         yield slot
       ensure
+        @in_use.sub(1)
         if @closed
           close_socket(slot)
         else
@@ -118,6 +161,133 @@ module DruseDriver
           end
         end
       end
+    end
+
+    private def acquire_slot : {Slot, Time::Span}
+      select
+      when received = @pool.receive?
+        raise Error.new("redis client is closed") unless received
+        return {received, Time::Span::ZERO}
+      else
+      end
+
+      unless try_enter_wait_queue
+        in_use = @in_use.get
+        waiters = @waiters.get
+        record_exhausted(PoolExhaustedError::Reason::MaxWaiters, Time::Span::ZERO)
+        notify_checkout(Time::Span::ZERO, in_use, waiters, PoolExhaustedError::Reason::MaxWaiters)
+        raise PoolExhaustedError.new(
+          "redis connection pool exhausted for #{address} (max_waiters=#{@max_waiters}, in_use=#{in_use}, waiters=#{waiters})",
+          reason: PoolExhaustedError::Reason::MaxWaiters,
+          address: address,
+          wait_time: Time::Span::ZERO,
+          in_use: in_use,
+          waiters: waiters,
+        )
+      end
+
+      wait_start = monotonic_now
+      slot : Slot? = nil
+      timed_out = false
+      begin
+        select
+        when received = @pool.receive?
+          raise Error.new("redis client is closed") unless received
+          slot = received
+        when timeout(@checkout_timeout)
+          timed_out = true
+        end
+      ensure
+        @waiters.sub(1)
+      end
+
+      wait_time = elapsed_since(wait_start)
+      if timed_out
+        in_use = @in_use.get
+        waiters = @waiters.get
+        record_exhausted(PoolExhaustedError::Reason::Timeout, wait_time)
+        notify_checkout(wait_time, in_use, waiters, PoolExhaustedError::Reason::Timeout)
+        raise PoolExhaustedError.new(
+          "redis connection pool checkout timed out after #{@checkout_timeout} for #{address} (in_use=#{in_use}, waiters=#{waiters})",
+          reason: PoolExhaustedError::Reason::Timeout,
+          address: address,
+          wait_time: wait_time,
+          in_use: in_use,
+          waiters: waiters,
+        )
+      end
+
+      {slot.not_nil!, wait_time}
+    end
+
+    private def try_enter_wait_queue : Bool
+      limit = @max_waiters
+      unless limit
+        @waiters.add(1)
+        return true
+      end
+      loop do
+        current = @waiters.get
+        return false if current >= limit
+        _, swapped = @waiters.compare_and_set(current, current + 1)
+        return true if swapped
+      end
+    end
+
+    private def record_checkout(wait_time : Time::Span) : Nil
+      @metrics_mutex.synchronize do
+        @checkout_count += 1_u64
+        @total_wait_time += wait_time
+        @max_wait_time = wait_time if wait_time > @max_wait_time
+      end
+    end
+
+    private def record_exhausted(reason : PoolExhaustedError::Reason, wait_time : Time::Span) : Nil
+      @metrics_mutex.synchronize do
+        case reason
+        in PoolExhaustedError::Reason::Timeout
+          @timeout_count += 1_u64
+        in PoolExhaustedError::Reason::MaxWaiters
+          @max_waiters_rejected_count += 1_u64
+        end
+        @total_wait_time += wait_time
+        @max_wait_time = wait_time if wait_time > @max_wait_time
+      end
+    end
+
+    private def notify_checkout(
+      wait_time : Time::Span,
+      in_use : Int32,
+      waiters : Int32,
+      exhausted_reason : PoolExhaustedError::Reason?,
+    ) : Nil
+      return unless callback = @on_checkout
+      callback.call(
+        CheckoutEvent.new(
+          address: address,
+          wait_time: wait_time,
+          in_use: in_use,
+          waiters: waiters,
+          pool_size: @pool_size,
+          exhausted_reason: exhausted_reason,
+        )
+      )
+    end
+
+    private def monotonic_now
+      {% if compare_versions(Crystal::VERSION, "1.15.0") >= 0 %}
+        Time.instant
+      {% else %}
+        Time.monotonic
+      {% end %}
+    end
+
+    private def elapsed_since(started) : Time::Span
+      {% if compare_versions(Crystal::VERSION, "1.15.0") >= 0 %}
+        started.elapsed
+      {% else %}
+        Time.monotonic - started
+      {% end %}
     end
 
     private def can_retry?(was_reused : Bool, write_failed : Bool, ex : IO::Error, args : Array(String)) : Bool

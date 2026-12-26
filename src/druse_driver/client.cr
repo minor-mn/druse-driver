@@ -2,13 +2,17 @@ module DruseDriver
   class Client
     include Commands
 
-    DEFAULT_POOL_SIZE = 8
-    DEFAULT_TIMEOUT   = 5.seconds
-    BATCH_SIZE        = 200
+    DEFAULT_POOL_SIZE              = 8
+    DEFAULT_TIMEOUT                = 5.seconds
+    DEFAULT_CHECKOUT_TIMEOUT       = 1.second
+    DEFAULT_MAX_WAITERS_MULTIPLIER =   4
+    BATCH_SIZE                     = 200
 
     getter url : String
     getter pool_size : Int32
     getter timeout : Time::Span
+    getter checkout_timeout : Time::Span
+    getter max_waiters : Int32?
 
     @default_pool : EndpointPool
     @prefix_pools : Array({String, EndpointPool})
@@ -23,16 +27,39 @@ module DruseDriver
       @pool_size : Int32 = DEFAULT_POOL_SIZE,
       @timeout : Time::Span = DEFAULT_TIMEOUT,
       prefix_urls : Hash(String, String) = {} of String => String,
+      @checkout_timeout : Time::Span = DEFAULT_CHECKOUT_TIMEOUT,
+      @max_waiters : Int32? = pool_size * DEFAULT_MAX_WAITERS_MULTIPLIER,
+      on_checkout : CheckoutCallback? = nil,
     )
       raise ArgumentError.new("pool_size must be positive") unless @pool_size > 0
-      @default_pool = EndpointPool.new(@url, @pool_size, @timeout)
+      raise ArgumentError.new("timeout must be positive") unless @timeout > Time::Span::ZERO
+      raise ArgumentError.new("checkout_timeout must be positive") unless @checkout_timeout > Time::Span::ZERO
+      if (mw = @max_waiters) && mw < 0
+        raise ArgumentError.new("max_waiters must be non-negative")
+      end
+
+      @default_pool = EndpointPool.new(
+        @url,
+        @pool_size,
+        @timeout,
+        checkout_timeout: @checkout_timeout,
+        max_waiters: @max_waiters,
+        on_checkout: on_checkout,
+      )
 
       pools_by_url = {@url => @default_pool}
       routes = [] of {String, EndpointPool}
       prefix_urls.each do |prefix, target_url|
         raise ArgumentError.new("prefix must not be empty") if prefix.empty?
         pool = pools_by_url[target_url]? || begin
-          created = EndpointPool.new(target_url, @pool_size, @timeout)
+          created = EndpointPool.new(
+            target_url,
+            @pool_size,
+            @timeout,
+            checkout_timeout: @checkout_timeout,
+            max_waiters: @max_waiters,
+            on_checkout: on_checkout,
+          )
           pools_by_url[target_url] = created
           created
         end
@@ -125,6 +152,16 @@ module DruseDriver
         break if cursor == "0"
       end
       keys.uniq
+    end
+
+    # Returns point-in-time utilization and wait metrics for all endpoint pools.
+    def pool_stats : Array(PoolStats)
+      @all_pools.map(&.stats)
+    end
+
+    # Returns point-in-time utilization and wait metrics for the pool handling *key*.
+    def pool_stats(key : String) : PoolStats
+      pool_for_key(key).stats
     end
 
     def close : Nil

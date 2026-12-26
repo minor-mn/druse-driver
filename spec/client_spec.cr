@@ -589,4 +589,202 @@ describe DruseDriver::Client do
     gate.try(&.close)
     server.try(&.close)
   end
+
+  it "validates checkout_timeout, timeout, and max_waiters options" do
+    expect_raises(ArgumentError, /timeout must be positive/) do
+      DruseDriver::Client.new("redis://127.0.0.1:6379", timeout: 0.seconds)
+    end
+    expect_raises(ArgumentError, /checkout_timeout must be positive/) do
+      DruseDriver::Client.new("redis://127.0.0.1:6379", checkout_timeout: 0.seconds)
+    end
+    expect_raises(ArgumentError, /max_waiters must be non-negative/) do
+      DruseDriver::Client.new("redis://127.0.0.1:6379", max_waiters: -1)
+    end
+
+    client = DruseDriver::Client.new("redis://127.0.0.1:6379", pool_size: 3)
+    client.checkout_timeout.should eq(DruseDriver::Client::DEFAULT_CHECKOUT_TIMEOUT)
+    client.max_waiters.should eq(12)
+    client.close
+  end
+
+  it "raises PoolExhaustedError when checkout_timeout elapses and recovers afterwards" do
+    gate = Channel(Nil).new
+    server, port = MockRespServer.tcp do |args|
+      case args[0]
+      when "AUTH" then "+OK\r\n"
+      when "GET"
+        gate.receive? if args[1] == "slow"
+        bulk(args[1])
+      else
+        "+PONG\r\n"
+      end
+    end
+
+    events = [] of DruseDriver::CheckoutEvent
+    client = DruseDriver::Client.new(
+      "redis://:s3cret@127.0.0.1:#{port}",
+      pool_size: 1,
+      checkout_timeout: 60.milliseconds,
+      on_checkout: ->(ev : DruseDriver::CheckoutEvent) { events << ev },
+    )
+
+    in_flight = Channel(String?).new(1)
+    spawn { in_flight.send(client.get("slow")) }
+    wait_until { server.commands.any? { |cmd| cmd == ["GET", "slow"] } }
+
+    error = expect_raises(DruseDriver::PoolExhaustedError) { client.get("second") }
+    error.reason.should eq(DruseDriver::PoolExhaustedError::Reason::Timeout)
+    error.address.should eq("127.0.0.1:#{port}")
+    error.message.to_s.should_not contain("s3cret")
+    error.wait_time.should be >= 40.milliseconds
+    error.in_use.should eq(1)
+    error.waiters.should eq(0)
+
+    # Health check uses the same pool and fails fast instead of hanging.
+    client.ping_all?.should be_false
+
+    gate.send(nil)
+    in_flight.receive.should eq("slow")
+
+    client.get("after").should eq("after")
+    stats = client.pool_stats.first
+    stats.in_use.should eq(0)
+    stats.available.should eq(1)
+    stats.waiters.should eq(0)
+    stats.checkout_count.should eq(2_u64)
+    stats.timeout_count.should eq(2_u64)
+    stats.max_waiters_rejected_count.should eq(0_u64)
+    stats.exhausted_count.should eq(2_u64)
+    stats.max_wait_time.should be >= 40.milliseconds
+
+    events.count(&.exhausted?).should eq(2)
+    events.count { |ev| !ev.exhausted? }.should eq(2)
+    client.close
+  ensure
+    gate.try(&.close)
+    server.try(&.close)
+  end
+
+  it "rejects immediately with PoolExhaustedError when max_waiters is reached" do
+    gate = Channel(Nil).new
+    server, port = MockRespServer.tcp do |args|
+      gate.receive? if args[1] == "first"
+      bulk(args[1])
+    end
+
+    events = [] of DruseDriver::CheckoutEvent
+    client = DruseDriver::Client.new(
+      "redis://127.0.0.1:#{port}",
+      pool_size: 1,
+      checkout_timeout: 5.seconds,
+      max_waiters: 1,
+      on_checkout: ->(ev : DruseDriver::CheckoutEvent) { events << ev },
+    )
+
+    first_done = Channel(String?).new(1)
+    second_done = Channel(String?).new(1)
+    spawn { first_done.send(client.get("first")) }
+    wait_until { server.commands.size == 1 }
+
+    spawn { second_done.send(client.get("second")) }
+    wait_until { client.pool_stats.first.waiters == 1 }
+
+    during = client.pool_stats.first
+    during.in_use.should eq(1)
+    during.available.should eq(0)
+    during.waiters.should eq(1)
+
+    started = Time.utc
+    error = expect_raises(DruseDriver::PoolExhaustedError) { client.get("third") }
+    elapsed = Time.utc - started
+    elapsed.should be < 500.milliseconds
+    error.reason.should eq(DruseDriver::PoolExhaustedError::Reason::MaxWaiters)
+    error.wait_time.should eq(Time::Span::ZERO)
+    error.in_use.should eq(1)
+    error.waiters.should eq(1)
+
+    gate.send(nil)
+    first_done.receive.should eq("first")
+    second_done.receive.should eq("second")
+
+    stats = client.pool_stats.first
+    stats.in_use.should eq(0)
+    stats.waiters.should eq(0)
+    stats.checkout_count.should eq(2_u64)
+    stats.timeout_count.should eq(0_u64)
+    stats.max_waiters_rejected_count.should eq(1_u64)
+    stats.exhausted_count.should eq(1_u64)
+    stats.total_wait_time.should be > Time::Span::ZERO
+    stats.max_wait_time.should be > Time::Span::ZERO
+
+    rejected = events.find { |ev| ev.exhausted_reason == DruseDriver::PoolExhaustedError::Reason::MaxWaiters }
+    rejected.should_not be_nil
+    client.close
+  ensure
+    gate.try(&.close)
+    server.try(&.close)
+  end
+
+  it "supports max_waiters: 0 to reject any queuing immediately" do
+    gate = Channel(Nil).new
+    server, port = MockRespServer.tcp do |args|
+      gate.receive? if args[1] == "first"
+      bulk(args[1])
+    end
+
+    client = DruseDriver::Client.new(
+      "redis://127.0.0.1:#{port}",
+      pool_size: 1,
+      checkout_timeout: 5.seconds,
+      max_waiters: 0,
+    )
+
+    first_done = Channel(String?).new(1)
+    spawn { first_done.send(client.get("first")) }
+    wait_until { server.commands.size == 1 }
+
+    error = expect_raises(DruseDriver::PoolExhaustedError) { client.get("second") }
+    error.reason.should eq(DruseDriver::PoolExhaustedError::Reason::MaxWaiters)
+
+    gate.send(nil)
+    first_done.receive.should eq("first")
+    client.close
+  ensure
+    gate.try(&.close)
+    server.try(&.close)
+  end
+
+  it "exposes per-endpoint pool_stats and releases the slot if on_checkout raises" do
+    default_srv, default_port = MockRespServer.tcp { |_args| "+OK\r\n" }
+    vuln_srv, vuln_port = MockRespServer.tcp { |_args| "+OK\r\n" }
+
+    should_raise = true
+    client = DruseDriver::Client.new(
+      "redis://127.0.0.1:#{default_port}",
+      pool_size: 1,
+      prefix_urls: {"vuln:" => "redis://127.0.0.1:#{vuln_port}"},
+      on_checkout: ->(_ev : DruseDriver::CheckoutEvent) {
+        if should_raise
+          should_raise = false
+          raise "callback boom"
+        end
+      },
+    )
+
+    expect_raises(Exception, "callback boom") { client.get("app:1") }
+    # Slot must have been returned despite the callback exception.
+    client.get("app:1").should eq("OK")
+    client.get("vuln:1").should eq("OK")
+
+    client.pool_stats.size.should eq(2)
+    client.pool_stats("app:1").address.should eq("127.0.0.1:#{default_port}")
+    client.pool_stats("app:1").in_use.should eq(0)
+    client.pool_stats("app:1").checkout_count.should eq(2_u64)
+    client.pool_stats("vuln:1").address.should eq("127.0.0.1:#{vuln_port}")
+    client.pool_stats("vuln:1").checkout_count.should eq(1_u64)
+    client.close
+  ensure
+    default_srv.try(&.close)
+    vuln_srv.try(&.close)
+  end
 end
